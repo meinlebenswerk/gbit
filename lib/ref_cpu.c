@@ -138,10 +138,9 @@ static void mmu_write(struct gb_state *s, u16 addr, u8 val)
     access->addr = addr;
     access->val = val;
 }
-static u8 mmu_read(struct gb_state *s, u16 addr)
+static u8 mmu_read(struct gb_state *s, u16 addr, bool no_record)
 {
     (void)s;
-    //struct mem_acccess *access = &mem_accesses[num_mem_accesses++];
     u8 ret;
 
     if (addr < instruction_mem_size)
@@ -149,26 +148,27 @@ static u8 mmu_read(struct gb_state *s, u16 addr)
     else
         ret = 0xaa;
 
-    /*
-    access->type = MEM_ACCESS_READ;
-    access->addr = addr;
-    access->val = ret;
-    */
+    if(!no_record) {
+        struct mem_access *access = &mem_accesses[num_mem_accesses++];
+        access->type = MEM_ACCESS_READ;
+        access->addr = addr;
+        access->val = ret;
+    }
 
     return ret;
 }
-static u16 mmu_read16(struct gb_state *s, u16 location)
+static u16 mmu_read16(struct gb_state *s, u16 location, bool no_record)
 {
-    return mmu_read(s, location) | ((u16)mmu_read(s, location + 1) << 8);
+    return mmu_read(s, location, no_record) | ((u16)mmu_read(s, location + 1, no_record) << 8);
 }
 static void mmu_write16(struct gb_state *s, u16 location, u16 value)
 {
     mmu_write(s, location, value & 0xff);
     mmu_write(s, location + 1, value >> 8);
 }
-static u16 mmu_pop16(struct gb_state *s)
+static u16 mmu_pop16(struct gb_state *s, bool no_record)
 {
-    u16 val = mmu_read16(s, s->sp);
+    u16 val = mmu_read16(s, s->sp, no_record);
     s->sp += 2;
     return val;
 }
@@ -196,9 +196,9 @@ void mmu_push16(struct gb_state *s, u16 value)
 #define DE s->reg16.DE
 #define HL s->reg16.HL
 #define M(op, value, mask) (((op) & (mask)) == (value))
-#define mem(loc) (mmu_read(s, loc))
-#define IMM8  (mmu_read(s, s->pc))
-#define IMM16 (mmu_read(s, s->pc) | (mmu_read(s, s->pc + 1) << 8))
+#define mem(loc) (mmu_read(s, loc, false))
+#define IMM8  (mmu_read(s, s->pc, false))
+#define IMM16 (mmu_read(s, s->pc, false) | (mmu_read(s, s->pc + 1, false) << 8))
 #define REG8(bitpos) luts.reg8_lut[(op >> bitpos) & 7]
 #define REG16(bitpos) luts.reg16_lut[((op >> bitpos) & 3)]
 #define REG16S(bitpos) luts.reg16s_lut[((op >> bitpos) & 3)]
@@ -206,7 +206,7 @@ void mmu_push16(struct gb_state *s, u16 value)
 
 static int cpu_do_cb_instruction(struct gb_state *s)
 {
-    u8 op = mmu_read(s, s->pc++);
+    u8 op = mmu_read(s, s->pc++, false);
 
     if (M(op, 0x00, 0xf8)) { /* RLC reg8 */
         u8 *reg = REG8(0);
@@ -306,7 +306,7 @@ static int cpu_do_cb_instruction(struct gb_state *s)
 
 static int cpu_do_instruction(struct gb_state *s)
 {
-    u8 op = mmu_read(s, s->pc++);
+    u8 op = mmu_read(s, s->pc++, false);
     if (M(op, 0x00, 0xff)) { /* NOP */
     } else if (M(op, 0x01, 0xcf)) { /* LD reg16, u16 */
         u16 *dst = REG16(4);
@@ -392,8 +392,11 @@ static int cpu_do_instruction(struct gb_state *s)
         A = res;
     } else if (M(op, 0x20, 0xe7)) { /* JR cond, off8 */
         u8 flag = (op >> 3) & 3;
+        // always read the offset 
+        s8 offset = (s8)IMM8;
+        // but only conditionally take the jump
         if (((F & flagmasks[flag]) ? 1 : 0) == (flag & 1))
-            s->pc += (s8)IMM8;
+            s->pc += offset;
         s->pc++;
     } else if (M(op, 0x22, 0xff)) { /* LDI (HL), A */
         mmu_write(s, HL, A);
@@ -430,7 +433,7 @@ static int cpu_do_instruction(struct gb_state *s)
         ZF = A == 0;
         HF = 0;
     } else if (M(op, 0x2a, 0xff)) { /* LDI A, (HL) */
-        A = mmu_read(s, HL);
+        A = mmu_read(s, HL, false);
         HL++;
     } else if (M(op, 0x2f, 0xff)) { /* CPL */
         A = ~A;
@@ -444,7 +447,7 @@ static int cpu_do_instruction(struct gb_state *s)
         HF = 0;
         CF = 1;
     } else if (M(op, 0x3a, 0xff)) { /* LDD A, (HL) */
-        A = mmu_read(s, HL);
+        A = mmu_read(s, HL, false);
         HL--;
     } else if (M(op, 0x3f, 0xff)) { /* CCF */
         CF = CF ? 0 : 1;
@@ -527,16 +530,19 @@ static int cpu_do_instruction(struct gb_state *s)
 
         u8 flag = (op >> 3) & 3;
         if (((F & flagmasks[flag]) ? 1 : 0) == (flag & 1))
-            s->pc = mmu_pop16(s);
+            s->pc = mmu_pop16(s, false);
 
     } else if (M(op, 0xc1, 0xcf)) { /* POP reg16 */
         u16 *dst = REG16S(4);
-        *dst = mmu_pop16(s);
+        *dst = mmu_pop16(s, false);
         F = F & 0xf0;
     } else if (M(op, 0xc2, 0xe7)) { /* JP cond, imm16 */
         u8 flag = (op >> 3) & 3;
+        // always read the address
+        u16 imm16 = IMM16;
+        // but only jump there conditionally
         if (((F & flagmasks[flag]) ? 1 : 0) == (flag & 1))
-            s->pc = IMM16;
+            s->pc = imm16;
         else
             s->pc += 2;
     } else if (M(op, 0xc3, 0xff)) { /* JP imm16 */
@@ -553,10 +559,11 @@ static int cpu_do_instruction(struct gb_state *s)
         u16 *src = REG16S(4);
         mmu_push16(s,*src);
     } else if (M(op, 0xc6, 0xff)) { /* ADD A, imm8 */
-        u16 res = A + IMM8;
+        u8 imm8 = IMM8;
+        u16 res = A + imm8;
         ZF = (u8)res == 0;
         NF = 0;
-        HF = (A ^ IMM8 ^ res) & 0x10 ? 1 : 0;
+        HF = (A ^ imm8 ^ res) & 0x10 ? 1 : 0;
         CF = res & 0x100 ? 1 : 0;
         A = (u8)res;
         s->pc++;
@@ -564,36 +571,39 @@ static int cpu_do_instruction(struct gb_state *s)
         mmu_push16(s, s->pc);
         s->pc = ((op >> 3) & 7) * 8;
     } else if (M(op, 0xc9, 0xff)) { /* RET */
-        s->pc = mmu_pop16(s);
+        s->pc = mmu_pop16(s, false);
     } else if (M(op, 0xcd, 0xff)) { /* CALL imm16 */
         u16 dst = IMM16;
         mmu_push16(s, s->pc + 2);
         s->pc = dst;
     } else if (M(op, 0xce, 0xff)) { /* ADC imm8 */
-        u16 res = A + IMM8 + CF;
+        u8 imm8 = IMM8;
+        u16 res = A + imm8 + CF;
         ZF = (u8)res == 0;
         NF = 0;
-        HF = (A ^ IMM8 ^ res) & 0x10 ? 1 : 0;
+        HF = (A ^ imm8 ^ res) & 0x10 ? 1 : 0;
         CF = res & 0x100 ? 1 : 0;
         A = (u8)res;
         s->pc++;
     } else if (M(op, 0xd6, 0xff)) { /* SUB imm8 */
-        u8 res = A - IMM8;
+        u8 imm8 = IMM8;
+        u8 res = A - imm8;
         ZF = res == 0;
         NF = 1;
-        HF = ((s32)A & 0xf) - (IMM8 & 0xf) < 0;
-        CF = A < IMM8;
+        HF = ((s32)A & 0xf) - (imm8 & 0xf) < 0;
+        CF = A < imm8;
         A = res;
         s->pc++;
     } else if (M(op, 0xd9, 0xff)) { /* RETI */
-        s->pc = mmu_pop16(s);
+        s->pc = mmu_pop16(s, false);
         s->interrupts_master_enabled = 1;
     } else if (M(op, 0xde, 0xff)) { /* SBC imm8 */
-        u8 res = A - IMM8 - CF;
+        u8 imm8 = IMM8;
+        u8 res = A - imm8 - CF;
         ZF = res == 0;
         NF = 1;
-        HF = ((s32)A & 0xf) - (IMM8 & 0xf) - CF < 0;
-        CF = A < IMM8 + CF;
+        HF = ((s32)A & 0xf) - (imm8 & 0xf) - CF < 0;
+        CF = A < imm8 + CF;
         A = res;
         s->pc++;
     } else if (M(op, 0xe0, 0xff)) { /* LD (0xff00 + imm8), A */
@@ -609,12 +619,13 @@ static int cpu_do_instruction(struct gb_state *s)
         HF = 1;
         CF = 0;
     } else if (M(op, 0xe8, 0xff)) { /* ADD SP, imm8s */
-        s8 off = (s8)IMM8;
+        u8 imm8 = IMM8;
+        s8 off = (s8)imm8;
         u32 res = s->sp + off;
         ZF = 0;
         NF = 0;
-        HF = (s->sp & 0xf) + (IMM8 & 0xf) > 0xf;
-        CF = (s->sp & 0xff) + (IMM8 & 0xff) > 0xff;
+        HF = (s->sp & 0xf) + (imm8 & 0xf) > 0xf;
+        CF = (s->sp & 0xff) + (imm8 & 0xff) > 0xff;
         s->sp = res;
         s->pc++;
     } else if (M(op, 0xe9, 0xff)) { /* LD PC, HL (or JP (HL) ) */
@@ -629,10 +640,10 @@ static int cpu_do_instruction(struct gb_state *s)
         s->pc++;
         F = A ? 0 : FLAG_Z;
     } else if (M(op, 0xf0, 0xff)) { /* LD A, (0xff00 + imm8) */
-        A = mmu_read(s, 0xff00 + IMM8);
+        A = mmu_read(s, 0xff00 + IMM8, false);
         s->pc++;
     } else if (M(op, 0xf2, 0xff)) { /* LD A, (0xff00 + C) */
-        A = mmu_read(s, 0xff00 + C);
+        A = mmu_read(s, 0xff00 + C, false);
     } else if (M(op, 0xf3, 0xff)) { /* DI */
         s->interrupts_master_enabled = 0;
     } else if (M(op, 0xf6, 0xff)) { /* OR imm8 */
@@ -640,17 +651,18 @@ static int cpu_do_instruction(struct gb_state *s)
         F = A ? 0 : FLAG_Z;
         s->pc++;
     } else if (M(op, 0xf8, 0xff)) { /* LD HL, SP + imm8 */
-        u32 res = (u32)s->sp + (s8)IMM8;
+        u8 imm8 = IMM8;
+        u32 res = (u32)s->sp + (s8)imm8;
         ZF = 0;
         NF = 0;
-        HF = (s->sp & 0xf) + (IMM8 & 0xf) > 0xf;
-        CF = (s->sp & 0xff) + (IMM8 & 0xff) > 0xff;
+        HF = (s->sp & 0xf) + (imm8 & 0xf) > 0xf;
+        CF = (s->sp & 0xff) + (imm8 & 0xff) > 0xff;
         HL = (u16)res;
         s->pc++;
     } else if (M(op, 0xf9, 0xff)) { /* LD SP, HL */
         s->sp = HL;
     } else if (M(op, 0xfa, 0xff)) { /* LD A, (imm16) */
-        A = mmu_read(s, IMM16);
+        A = mmu_read(s, IMM16, false);
         s->pc += 2;
     } else if (M(op, 0xfb, 0xff)) { /* EI */
         s->interrupts_master_enabled = 1;
@@ -718,10 +730,10 @@ int rcpu_step(void)
     u8 op;
     int cycles = 0;
 
-    op = mmu_read(s, s->pc);
+    op = mmu_read(s, s->pc, true);
     cycles = cycles_per_instruction[op];
     if (op == 0xcb) {
-        op = mmu_read(s, s->pc + 1);
+        op = mmu_read(s, s->pc + 1, true);
         cycles = cycles_per_instruction_cb[op];
     }
 

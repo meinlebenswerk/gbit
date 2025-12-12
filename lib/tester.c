@@ -78,8 +78,11 @@ static int states_mem_accesses_eq(struct state *s1, struct state *s2)
 {
     int i;
 
-    if (s1->num_mem_accesses != s2->num_mem_accesses)
+    if (s1->num_mem_accesses != s2->num_mem_accesses) {
+        printf("Number of memory accesses differ: %d != %d\n",
+               s1->num_mem_accesses, s2->num_mem_accesses);
         return 0;
+    }
 
     /* Sort memory accesses by address before comparing them. Usually the order
      * of memory accesses do not matter (e.g., the order of bytes of a 16-bit
